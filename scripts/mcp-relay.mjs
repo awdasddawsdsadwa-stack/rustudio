@@ -140,6 +140,13 @@ const WS_PING_INTERVAL_MS = 20_000;
 const WS_CLOSE_DESTROY_MS = 1000;
 const WS_REGISTER_TIMEOUT_MS = 15_000;
 const RECONNECT_GRACE_MS = 2500;
+// How long calls a native app is running wait for it to reconnect.
+const CALL_HOLD_MS = 60_000;
+// Answers kept for clients that connect while the device is away. Tool lists
+// are the same for everyone on a version, so sessions share them.
+const MAX_CACHED_INIT_BYTES = 32 * 1024;
+const MAX_CACHED_TOOLS_BYTES = 512 * 1024;
+const MAX_CACHED_TOOL_LISTS = 32;
 const AUTH_CODE_TTL_MS = 5 * 60 * 1000;
 const ACCESS_TOKEN_TTL_SEC = 3600;
 const REFRESH_TOKEN_TTL_MS = 30 * 24 * 60 * 60 * 1000;
@@ -619,6 +626,9 @@ export function createMcpRelay(opts = {}) {
   const sessionIdleEvictMs = Math.max(1, Number(opts.sessionIdleEvictMs ?? SESSION_IDLE_EVICT_MS) || SESSION_IDLE_EVICT_MS);
   const pingIntervalMs = Math.max(1, Number(opts.pingIntervalMs ?? WS_PING_INTERVAL_MS) || WS_PING_INTERVAL_MS);
   const reconnectGraceMs = Math.max(0, Number(opts.reconnectGraceMs ?? RECONNECT_GRACE_MS));
+  const callHoldMs = Math.max(0, Number(opts.callHoldMs ?? CALL_HOLD_MS));
+  /** @type {Map<string, any>} hash -> tools/list result, oldest first */
+  const toolLists = new Map();
   const authFailLimiter = makeRateLimiter(
     Math.max(1, Number(opts.authFailLimit ?? AUTH_FAIL_LIMIT_DEFAULT) || AUTH_FAIL_LIMIT_DEFAULT),
   );
@@ -947,6 +957,7 @@ export function createMcpRelay(opts = {}) {
           pendingCalls: new Map(),
           mcpClients,
           reconnectWaiters: [],
+          ...callState(),
         });
       }
     }
@@ -1002,6 +1013,11 @@ export function createMcpRelay(opts = {}) {
 
   loadStateSync();
 
+  /** Per-session call bookkeeping; none of it is saved across restarts. */
+  function callState() {
+    return { resumesCalls: false, holdTimer: null, cachedInit: null, cachedTools: null };
+  }
+
   function getOrCreateSession(sessionId) {
     let s = sessions.get(sessionId);
     if (!s) {
@@ -1022,6 +1038,7 @@ export function createMcpRelay(opts = {}) {
         mcpClients: new Map(),
         /** Waiters notified when tab reconnects. */
         reconnectWaiters: [],
+        ...callState(),
       };
       sessions.set(sessionId, s);
     }
@@ -1149,16 +1166,71 @@ export function createMcpRelay(opts = {}) {
     });
   }
 
+  /** The person's side of a session, for messages an AI client shows them. */
+  function deviceName(session) {
+    const p = session.info?.platform;
+    return p === "android" || p === "ios" ? "The Rustudio app on the phone or tablet" : "The Rustudio Web browser tab";
+  }
+
+  function rejectCalls(session, message, except = null) {
+    for (const [id, pending] of session.pendingCalls) {
+      if (except?.has(id)) continue;
+      clearTimeout(pending.timer);
+      session.pendingCalls.delete(id);
+      pending.reject(new Error(message));
+    }
+  }
+
+  function rememberReply(session, rpcMsg, reply) {
+    const result = reply.response?.result;
+    if (!result) return;
+    if (rpcMsg.method === "initialize") {
+      const text = JSON.stringify(result);
+      if (text.length <= MAX_CACHED_INIT_BYTES) session.cachedInit = text;
+    } else if (rpcMsg.method === "tools/list" && !rpcMsg.params?.cursor) {
+      const text = JSON.stringify(result);
+      if (text.length > MAX_CACHED_TOOLS_BYTES) return;
+      const key = crypto.createHash("sha256").update(text).digest("hex");
+      toolLists.delete(key);
+      toolLists.set(key, result);
+      if (toolLists.size > MAX_CACHED_TOOL_LISTS) toolLists.delete(toolLists.keys().next().value);
+      session.cachedTools = key;
+    }
+  }
+
+  /**
+   * What can be answered while the device is away. A client that gets an error
+   * here shows the connector without any tools until it is added again.
+   */
+  function offlineReply(session, rpcMsg) {
+    const answer = (result, initialized = null) => ({ response: { jsonrpc: "2.0", id: rpcMsg.id, result }, initialized });
+    if (rpcMsg.method === "ping") return answer({});
+    if (rpcMsg.method === "tools/list") {
+      const tools = session.cachedTools && toolLists.get(session.cachedTools);
+      return tools ? answer(tools) : null;
+    }
+    if (rpcMsg.method === "initialize" && session.cachedInit) {
+      const result = JSON.parse(session.cachedInit);
+      const asked = rpcMsg.params?.protocolVersion;
+      if (asked && asked !== result.protocolVersion) return null;
+      const { name, version } = rpcMsg.params?.clientInfo || {};
+      return answer(result, name ? [name, version].filter(Boolean).join(" ") : "client");
+    }
+    return null;
+  }
+
   function dispatchToTab(session, rpcMsg, clientName) {
     return new Promise(async (resolve, reject) => {
       if (!session.ws) {
         const back = await waitForReconnect(session, reconnectGraceMs);
         if (!back || !session.ws) {
           logRelay(`dispatch offline sid=${sidShort(session.id)} client=${clientName} method=${rpcMsg?.method || ""}`);
-          const hint =
-            session.disconnectedAt !== null
-              ? "The Rustudio Web browser tab is disconnected or backgrounded. If you are on iPhone Safari, switch back to the Rustudio tab and retry."
-              : "No Rustudio Web tab is currently connected for this MCP URL. Open Rustudio Web and enable MCP.";
+          const known = offlineReply(session, rpcMsg);
+          if (known) {
+            resolve(known);
+            return;
+          }
+          const hint = `${deviceName(session)} is disconnected or in the background, so this call did not run. Open Rustudio with MCP on, then retry.`;
           reject(Object.assign(new Error(hint), { code: "TAB_OFFLINE" }));
           return;
         }
@@ -1167,9 +1239,16 @@ export function createMcpRelay(opts = {}) {
       const timer = setTimeout(() => {
         session.pendingCalls.delete(reqId);
         logRelay(`dispatch timeout sid=${sidShort(session.id)} client=${clientName} method=${rpcMsg?.method || ""}`);
-        reject(new Error("Rustudio Web tab did not respond in time (it may be backgrounded or frozen)."));
+        reject(new Error(`${deviceName(session)} did not respond in time (it may be backgrounded or frozen).`));
       }, CALL_TIMEOUT_MS);
-      session.pendingCalls.set(reqId, { resolve, reject, timer });
+      session.pendingCalls.set(reqId, {
+        resolve: (reply) => {
+          rememberReply(session, rpcMsg, reply);
+          resolve(reply);
+        },
+        reject,
+        timer,
+      });
       const sent = session.ws.sendJson({
         type: "request",
         id: reqId,
@@ -1180,7 +1259,7 @@ export function createMcpRelay(opts = {}) {
         clearTimeout(timer);
         session.pendingCalls.delete(reqId);
         logRelay(`dispatch send-failed sid=${sidShort(session.id)} client=${clientName} method=${rpcMsg?.method || ""}`);
-        reject(new Error("Could not deliver request to Rustudio Web tab (WebSocket closed)."));
+        reject(new Error(`${deviceName(session)} just disconnected, so this call did not run. Retry it.`));
       }
     });
   }
@@ -1352,6 +1431,16 @@ export function createMcpRelay(opts = {}) {
           s.lastSeen = Date.now();
           s.disconnectedAt = null;
           boundSession = s;
+          // Native apps list the calls they still owe an answer, and send it
+          // on this connection. Any other never got there.
+          s.resumesCalls = Array.isArray(msg.calls);
+          clearTimeout(s.holdTimer);
+          s.holdTimer = null;
+          rejectCalls(
+            s,
+            `${deviceName(s)} reconnected without this call, so it has no result for it. Check the place before repeating a write.`,
+            new Set(s.resumesCalls ? msg.calls : []),
+          );
 
           const origin = requestOrigin(req, opts);
           conn.sendJson({
@@ -1435,16 +1524,20 @@ export function createMcpRelay(opts = {}) {
           setSessionWs(boundSession, null);
           boundSession.disconnectedAt = Date.now();
           if (logPresence || aborted > 0) {
-            logRelay(`close sid=${sidShort(boundSession.id)} abortedCalls=${aborted} active=${activeTabCount}`);
+            logRelay(`close sid=${sidShort(boundSession.id)} openCalls=${aborted} active=${activeTabCount}`);
           }
-          for (const [id, pending] of boundSession.pendingCalls) {
-            clearTimeout(pending.timer);
-            pending.reject(
-              new Error(
-                "Rustudio Web tab disconnected mid-call (on iPhone Safari, switching apps pauses the tab).",
-              ),
+          const session = boundSession;
+          const lost = () =>
+            rejectCalls(
+              session,
+              `${deviceName(session)} disconnected mid-call (switching apps can pause it). The call may have run: check the place before repeating a write.`,
             );
-            boundSession.pendingCalls.delete(id);
+          if (session.resumesCalls && aborted > 0 && !relayClosed) {
+            clearTimeout(session.holdTimer);
+            session.holdTimer = setTimeout(lost, callHoldMs);
+            session.holdTimer.unref?.();
+          } else {
+            lost();
           }
           schedulePresenceSave();
         }

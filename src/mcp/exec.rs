@@ -292,15 +292,7 @@ impl Editor {
         let project: Option<String> = None;
         ToolResult::json(&json!({
             "pid": me,
-            "platform": if cfg!(target_arch = "wasm32") {
-                "web"
-            } else if cfg!(target_os = "ios") {
-                "ios"
-            } else if cfg!(target_os = "android") {
-                "android"
-            } else {
-                "desktop"
-            },
+            "platform": super::platform(),
             "title": doc.title,
             "file": doc.path.as_ref().map(|p| p.display().to_string()),
             "roblox_place": doc.cloud.as_ref().map(|o| {

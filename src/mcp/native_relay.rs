@@ -8,6 +8,7 @@
 #![cfg(not(target_arch = "wasm32"))]
 
 use std::collections::VecDeque;
+use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
@@ -23,6 +24,13 @@ use super::server::{handle_message, ClientInfo, Job, ReplySink, ToolResult};
 pub const DEFAULT_RELAY_WS_URL: &str = "wss://web.rustudio.org/__mcp_ws";
 pub const DEFAULT_PUBLIC_ORIGIN: &str = "https://web.rustudio.org";
 const MAX_AUTH_REQUESTS: usize = 32;
+/// Largest frame sent to the relay, which closes the connection on one over
+/// 32 MiB (`MAX_WS_PAYLOAD` in scripts/mcp-relay.mjs).
+const MAX_FRAME_BYTES: usize = 31 * 1024 * 1024;
+/// Unconfirmed frames kept for the next connection.
+const MAX_OUTBOX_BYTES: usize = 48 * 1024 * 1024;
+/// Connections a frame is tried on before it is given up.
+const MAX_SEND_TRIES: u8 = 4;
 
 /// Connection phase shown in the MCP top-bar button & panel.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -50,7 +58,8 @@ pub struct OAuthClient {
 }
 
 enum OutMsg {
-    SendJson(String),
+    /// Kept until the relay confirms it. `call`: the request it answers.
+    Send { payload: String, call: Option<String> },
     SyncSettings {
         token: String,
         require_token: bool,
@@ -60,10 +69,99 @@ enum OutMsg {
     Shutdown,
 }
 
+/// A frame the relay hasn't confirmed yet.
+struct Kept {
+    payload: String,
+    call: Option<String>,
+    /// The ping sent right after it on this connection; its pong confirms it.
+    ping: Option<u64>,
+    tries: u8,
+}
+
+/// Frames for the relay, kept across reconnects. A phone's socket often dies
+/// unnoticed (another app in front, Wi-Fi to cellular): writes to it succeed
+/// and arrive nowhere, so a finished call's result would be lost.
+#[derive(Default)]
+struct Outbox {
+    kept: VecDeque<Kept>,
+    pings: u64,
+    pongs: u64,
+}
+
+impl Outbox {
+    /// Adds a frame; returns the calls whose results no longer fit.
+    fn push(&mut self, payload: String, call: Option<String>) -> Vec<String> {
+        self.kept.push_back(Kept { payload, call, ping: None, tries: 0 });
+        let mut bytes: usize = self.kept.iter().map(|k| k.payload.len()).sum();
+        let mut dropped = Vec::new();
+        while bytes > MAX_OUTBOX_BYTES && self.kept.len() > 1 {
+            let old = self.kept.pop_front().unwrap();
+            bytes -= old.payload.len();
+            dropped.extend(old.call);
+        }
+        dropped
+    }
+
+    /// A new connection: nothing was confirmed on it. Returns the calls given up.
+    fn reconnected(&mut self) -> Vec<String> {
+        (self.pings, self.pongs) = (0, 0);
+        let mut dropped = Vec::new();
+        self.kept.retain_mut(|k| {
+            k.ping = None;
+            let keep = k.tries < MAX_SEND_TRIES;
+            if !keep {
+                dropped.extend(k.call.take());
+            }
+            keep
+        });
+        dropped
+    }
+
+    fn ping<S: Read + Write>(&mut self, ws: &mut WebSocket<S>) -> tungstenite::Result<()> {
+        ws.send(Message::Text(json!({ "type": "ping" }).to_string().into()))?;
+        self.pings += 1;
+        Ok(())
+    }
+
+    /// Sends what this connection hasn't carried yet, then a ping to confirm it.
+    fn flush<S: Read + Write>(&mut self, ws: &mut WebSocket<S>) -> tungstenite::Result<()> {
+        let ping = self.pings + 1;
+        let mut sent = false;
+        for k in self.kept.iter_mut().filter(|k| k.ping.is_none()) {
+            k.tries += 1;
+            ws.send(Message::Text(k.payload.clone().into()))?;
+            k.ping = Some(ping);
+            sent = true;
+        }
+        if sent {
+            self.ping(ws)?;
+        }
+        Ok(())
+    }
+
+    /// Pongs come in order. Returns the calls whose results have arrived.
+    fn ponged(&mut self) -> Vec<String> {
+        self.pongs += 1;
+        let pongs = self.pongs;
+        let mut done = Vec::new();
+        self.kept.retain_mut(|k| {
+            let arrived = k.ping.is_some_and(|p| p <= pongs);
+            if arrived {
+                done.extend(k.call.take());
+            }
+            !arrived
+        });
+        done
+    }
+}
+
 struct SharedState {
     state: WebState,
     mcp_url: Option<String>,
     incoming_jobs: VecDeque<Job>,
+    /// Tool calls received whose results the relay hasn't confirmed. Told to
+    /// it on every register, so that it waits for these and no others.
+    open_calls: Vec<String>,
     auth_requests: VecDeque<PendingAuth>,
     clients: Vec<ClientInfo>,
     oauth_clients: Vec<OAuthClient>,
@@ -75,6 +173,10 @@ struct SharedState {
 }
 
 impl SharedState {
+    fn close_calls(&mut self, done: &[String]) {
+        self.open_calls.retain(|id| !done.contains(id));
+    }
+
     fn repaint(&self) {
         if let Some(c) = &self.ctx {
             crate::native_loop::wake(c);
@@ -279,6 +381,7 @@ fn relay_worker(
     keepalive: KeepaliveConfig,
 ) {
     let mut attempt: u32 = 0;
+    let mut outbox = Outbox::default();
     let sid_tag = {
         let st = shared.lock().unwrap();
         sid_prefix(&st.session_id).to_string()
@@ -299,7 +402,9 @@ fn relay_worker(
             Ok(mut ws) => {
                 configure_stream(ws.get_mut());
                 let reg = {
-                    let st = shared.lock().unwrap();
+                    let given_up = outbox.reconnected();
+                    let mut st = shared.lock().unwrap();
+                    st.close_calls(&given_up);
                     json!({
                         "type": "register",
                         "session": st.session_id,
@@ -307,6 +412,7 @@ fn relay_worker(
                         "require_token": st.require_token,
                         "info": st.info,
                         "visible": true,
+                        "calls": st.open_calls,
                     })
                     .to_string()
                 };
@@ -320,7 +426,7 @@ fn relay_worker(
                     };
                     st.repaint();
                     drop(st);
-                    if wait_backoff(&rx, attempt) {
+                    if wait_backoff(&rx, attempt, &shared, &mut outbox) {
                         return;
                     }
                     continue;
@@ -338,7 +444,7 @@ fn relay_worker(
                     };
                     st.repaint();
                 }
-                if wait_backoff(&rx, attempt) {
+                if wait_backoff(&rx, attempt, &shared, &mut outbox) {
                     return;
                 }
                 continue;
@@ -378,19 +484,13 @@ fn relay_worker(
                             Some(prev) => prev.min(probe_deadline),
                             None => probe_deadline,
                         });
-                        let ping = json!({ "type": "ping" }).to_string();
-                        if let Err(e) = ws.send(Message::Text(ping.into())) {
+                        if let Err(e) = outbox.ping(&mut ws) {
                             log::info!(target: "rustudio::mcp", "relay probe on resume failed, reconnecting (sid={sid_tag}): {e}");
                             reconnect_now = true;
                             break 'connected;
                         }
                     }
-                    Ok(OutMsg::SendJson(payload)) => {
-                        if let Err(e) = ws.send(Message::Text(payload.into())) {
-                            disconnect_reason = format!("send failed: {e}");
-                            break 'connected;
-                        }
-                    }
+                    Ok(OutMsg::Send { payload, call }) => keep(&shared, &mut outbox, payload, call),
                     Ok(OutMsg::SyncSettings {
                         token,
                         require_token,
@@ -416,6 +516,13 @@ fn relay_worker(
                 }
             }
 
+            if registered {
+                if let Err(e) = outbox.flush(&mut ws) {
+                    disconnect_reason = format!("send failed: {e}");
+                    break 'connected;
+                }
+            }
+
             if last_ping.elapsed() >= keepalive.ping_interval {
                 last_ping = Instant::now();
                 let deadline = Instant::now() + keepalive.ping_timeout;
@@ -423,8 +530,7 @@ fn relay_worker(
                     Some(prev) => prev.min(deadline),
                     None => deadline,
                 });
-                let ping = json!({ "type": "ping" }).to_string();
-                if let Err(e) = ws.send(Message::Text(ping.into())) {
+                if let Err(e) = outbox.ping(&mut ws) {
                     disconnect_reason = format!("keepalive failed: {e}");
                     break 'connected;
                 }
@@ -446,6 +552,10 @@ fn relay_worker(
             match ws.read() {
                 Ok(Message::Text(text)) => {
                     ping_deadline = None;
+                    if is_pong(text.as_str()) {
+                        let done = outbox.ponged();
+                        shared.lock().unwrap().close_calls(&done);
+                    }
                     if let Some(reply) = handle_relay_frame(text.as_str(), &shared, &mut attempt) {
                         if let Err(e) = ws.send(Message::Text(reply.into())) {
                             disconnect_reason = format!("reply send failed: {e}");
@@ -524,18 +634,32 @@ fn relay_worker(
                         attempt = 0;
                         break;
                     }
-                    Ok(_) => {}
+                    Ok(OutMsg::Send { payload, call }) => keep(&shared, &mut outbox, payload, call),
+                    Ok(OutMsg::SyncSettings { .. }) => {}
                 }
             }
-        } else if wait_backoff(&rx, attempt) {
+        } else if wait_backoff(&rx, attempt, &shared, &mut outbox) {
             return;
         }
     }
 }
 
+fn is_pong(text: &str) -> bool {
+    text.len() < 64 && serde_json::from_str::<J>(text).is_ok_and(|m| m["type"] == "pong")
+}
+
+/// Puts a frame in the outbox.
+fn keep(shared: &Mutex<SharedState>, outbox: &mut Outbox, payload: String, call: Option<String>) {
+    let dropped = outbox.push(payload, call);
+    if !dropped.is_empty() {
+        shared.lock().unwrap().close_calls(&dropped);
+    }
+}
+
 /// Sleeps for exponential backoff while listening for `Shutdown` (returns `true`)
-/// or `ReconnectNow` (returns `false` immediately).
-fn wait_backoff(rx: &Receiver<OutMsg>, attempt: u32) -> bool {
+/// or `ReconnectNow` (returns `false` immediately). What is sent meanwhile
+/// waits in the outbox (register carries the settings).
+fn wait_backoff(rx: &Receiver<OutMsg>, attempt: u32, shared: &Mutex<SharedState>, outbox: &mut Outbox) -> bool {
     let delay_ms = (500u64 << attempt.min(4)).min(8000);
     let deadline = Instant::now() + Duration::from_millis(delay_ms);
     loop {
@@ -546,7 +670,8 @@ fn wait_backoff(rx: &Receiver<OutMsg>, attempt: u32) -> bool {
         match rx.recv_timeout(rem) {
             Ok(OutMsg::Shutdown) | Err(RecvTimeoutError::Disconnected) => return true,
             Ok(OutMsg::ReconnectNow) => return false,
-            Ok(_) => {}
+            Ok(OutMsg::Send { payload, call }) => keep(shared, outbox, payload, call),
+            Ok(OutMsg::SyncSettings { .. }) => {}
             Err(RecvTimeoutError::Timeout) => return false,
         }
     }
@@ -660,6 +785,7 @@ fn handle_relay_frame(text: &str, shared: &Arc<Mutex<SharedState>>, attempt: &mu
                     "tool call queued (sid={}, tool={name}, client={client})",
                     sid_prefix(&st.session_id)
                 );
+                st.open_calls.push(req_id.clone());
                 st.incoming_jobs.push_back(Job {
                     tool: name.to_string(),
                     args,
@@ -768,6 +894,7 @@ impl WebTransport {
             state: WebState::Connecting,
             mcp_url: Some(fallback_mcp_url(&session_id)),
             incoming_jobs: VecDeque::new(),
+            open_calls: Vec::new(),
             auth_requests: VecDeque::new(),
             clients: Vec::new(),
             oauth_clients: Vec::new(),
@@ -862,11 +989,17 @@ impl WebTransport {
             "id": rpc_id,
             "result": { "content": r.content, "isError": r.is_error },
         });
-        self.send_json(&json!({
-            "type": "response",
-            "id": req_id,
-            "response": response,
-        }));
+        let mut payload = json!({ "type": "response", "id": req_id, "response": response }).to_string();
+        if payload.len() > MAX_FRAME_BYTES {
+            let r = ToolResult::error("The result is too large to send from this device. Ask for less (a smaller limit, line range, screenshot or recording).");
+            payload = json!({
+                "type": "response",
+                "id": req_id,
+                "response": { "jsonrpc": "2.0", "id": rpc_id, "result": { "content": r.content, "isError": true } },
+            })
+            .to_string();
+        }
+        let _ = self.tx.send(OutMsg::Send { payload, call: Some(req_id.to_string()) });
     }
 
     pub fn send_auth_decision(&self, auth_id: &str, approved: bool) {
@@ -889,7 +1022,7 @@ impl WebTransport {
     }
 
     fn send_json(&self, v: &J) {
-        let _ = self.tx.send(OutMsg::SendJson(v.to_string()));
+        let _ = self.tx.send(OutMsg::Send { payload: v.to_string(), call: None });
     }
 }
 
@@ -1064,6 +1197,96 @@ mod tests {
         }
         assert!(got_auth && got_job);
         server.join().unwrap();
+    }
+
+    /// The phone switched apps while a tool ran: its first connection takes the
+    /// result and dies without a word. The next one names the call and gets it.
+    #[test]
+    fn a_result_and_an_approval_survive_a_dead_connection() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let read = |ws: &mut WebSocket<TcpStream>| -> J {
+            loop {
+                if let Message::Text(t) = ws.read().unwrap() {
+                    return serde_json::from_str(t.as_str()).unwrap();
+                }
+            }
+        };
+        let accept = move |listener: &TcpListener| {
+            let (sock, _) = listener.accept().unwrap();
+            sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut ws = tungstenite::accept(sock).unwrap();
+            let reg = read(&mut ws);
+            assert_eq!(reg["type"], "register");
+            ws.send(Message::Text(json!({ "type": "registered" }).to_string().into())).unwrap();
+            (ws, reg["calls"].clone())
+        };
+        let server = thread::spawn(move || {
+            let (mut ws, calls) = accept(&listener);
+            assert_eq!(calls, json!([]));
+            let call = json!({ "type": "request", "id": "r1", "message": {
+                "jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": { "name": "session_info" } } });
+            ws.send(Message::Text(call.to_string().into())).unwrap();
+            // Both frames get here, but no pong ever says so.
+            assert_eq!(read(&mut ws)["id"], "r1");
+            drop(ws);
+
+            let (mut ws, calls) = accept(&listener);
+            assert_eq!(calls, json!(["r1"]), "the relay must know which call is still coming");
+            let mut got = Vec::new();
+            while got.len() < 2 {
+                let m = read(&mut ws);
+                match m["type"].as_str().unwrap() {
+                    "ping" => ws.send(Message::Text(json!({ "type": "pong" }).to_string().into())).unwrap(),
+                    kind => got.push(kind.to_string()),
+                }
+            }
+            assert_eq!(got, ["response", "auth_decision"]);
+            // Confirmed: a third connection has nothing left to say.
+            while read(&mut ws)["type"] != "ping" {}
+            ws.send(Message::Text(json!({ "type": "pong" }).to_string().into())).unwrap();
+            thread::sleep(Duration::from_millis(200));
+            drop(ws);
+            let (_ws, calls) = accept(&listener);
+            assert_eq!(calls, json!([]));
+        });
+
+        let mut t = WebTransport::start_with_url(
+            url,
+            "survivesession".into(),
+            "stub".into(),
+            true,
+            json!({}),
+            egui::Context::default(),
+        );
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let wait = |t: &mut WebTransport, done: &mut dyn FnMut(&mut WebTransport) -> bool| {
+            while !done(t) {
+                assert!(Instant::now() < deadline, "timed out in {:?}", t.state());
+                thread::sleep(Duration::from_millis(5));
+            }
+        };
+        wait(&mut t, &mut |t| {
+            t.drain_jobs().into_iter().any(|job| {
+                let ReplySink::Web { req_id, rpc_id } = job.reply else { unreachable!() };
+                t.send_tool_result(&req_id, &rpc_id, &ToolResult::text("done once"));
+                true
+            })
+        });
+        // Approved while there is no connection at all.
+        wait(&mut t, &mut |t| matches!(t.state(), WebState::Reconnecting { .. }));
+        t.send_auth_decision("auth_1", true);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn an_outbox_gives_up_what_never_gets_through() {
+        let mut o = Outbox::default();
+        assert!(o.push("x".repeat(MAX_OUTBOX_BYTES - 1), Some("old".into())).is_empty());
+        assert_eq!(o.push("yy".into(), Some("new".into())), ["old"]);
+        o.kept[0].tries = MAX_SEND_TRIES;
+        assert_eq!(o.reconnected(), ["new"]);
+        assert!(o.kept.is_empty());
     }
 
     #[test]

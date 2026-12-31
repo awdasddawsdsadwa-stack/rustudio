@@ -1435,3 +1435,127 @@ test("WsConn.close() force-destroys half-open sockets that never reply with FIN"
     relay.close();
   }
 });
+
+/** A native app's side: registers with the calls it still owes an answer. */
+function connectApp(wsUrl, session, calls) {
+  return new Promise((resolve, reject) => {
+    const ws = new WebSocket(wsUrl);
+    const requests = [];
+    const waiters = [];
+    ws.addEventListener("open", () => {
+      ws.send(JSON.stringify({ type: "register", session, token: "apptoken", require_token: true, info: { platform: "android" }, calls }));
+    });
+    ws.addEventListener("message", (ev) => {
+      const msg = JSON.parse(String(ev.data));
+      if (msg.type === "registered") {
+        resolve({
+          ws,
+          request: () => (requests.length ? Promise.resolve(requests.shift()) : new Promise((r) => waiters.push(r))),
+          answer: (id, response, initialized = null) => ws.send(JSON.stringify({ type: "response", id, response, initialized })),
+        });
+      } else if (msg.type === "request") {
+        const w = waiters.shift();
+        if (w) w(msg);
+        else requests.push(msg);
+      }
+    });
+    ws.addEventListener("error", reject);
+  });
+}
+
+function rpcTo(srv, session) {
+  return async (id, method, params) => {
+    const r = await fetch(`${srv.base}/__mcp/${session}`, {
+      method: "POST",
+      headers: { Authorization: "Bearer apptoken", "Content-Type": "application/json", Accept: "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id, method, params }),
+    });
+    return { mcpSession: r.headers.get("mcp-session-id"), ...(await r.json()) };
+  };
+}
+
+const closed = (ws) =>
+  new Promise((r) => {
+    ws.addEventListener("close", r);
+    ws.close();
+  });
+
+test("a native app's running call survives its reconnect; one that never arrived fails at once", async () => {
+  const session = "appresume12345";
+  const srv = await startServer({ reconnectGraceMs: 50 });
+  try {
+    const rpc = rpcTo(srv, session);
+    const first = await connectApp(srv.wsUrl, session, []);
+    const running = rpc(1, "tools/call", { name: "set_properties" });
+    const { id } = await first.request();
+    const lost = rpc(2, "tools/call", { name: "get_tree" });
+    await first.request();
+    await closed(first.ws);
+
+    const second = await connectApp(srv.wsUrl, session, [id]);
+    const failed = await lost;
+    assert.equal(failed.result.isError, true);
+    assert.match(failed.result.content[0].text, /phone or tablet reconnected without this call/);
+    second.answer(id, { jsonrpc: "2.0", id: 1, result: { content: [{ type: "text", text: "done once" }], isError: false } });
+    assert.equal((await running).result.content[0].text, "done once");
+    // The app sends it again when it can't know it arrived.
+    second.answer(id, { jsonrpc: "2.0", id: 1, result: {} });
+    second.ws.close();
+  } finally {
+    await srv.close();
+  }
+});
+
+test("a call held for a native app ends when the app stays away", async () => {
+  const session = "appgone123456";
+  const srv = await startServer({ callHoldMs: 80 });
+  try {
+    const app = await connectApp(srv.wsUrl, session, []);
+    const call = rpcTo(srv, session)(1, "tools/call", { name: "get_tree" });
+    await app.request();
+    const at = Date.now();
+    await closed(app.ws);
+    const r = await call;
+    assert.equal(r.result.isError, true);
+    assert.match(r.result.content[0].text, /may have run/);
+    assert.ok(Date.now() - at >= 60, "held for the reconnect");
+  } finally {
+    await srv.close();
+  }
+});
+
+test("a client that connects while the device is away still gets the tools", async () => {
+  const session = "appasleep12345";
+  const srv = await startServer({ reconnectGraceMs: 30 });
+  try {
+    const rpc = rpcTo(srv, session);
+    const init = { protocolVersion: "2025-06-18", clientInfo: { name: "Phone AI", version: "2" } };
+    const app = await connectApp(srv.wsUrl, session, []);
+    const results = {
+      initialize: { protocolVersion: "2025-06-18", serverInfo: { name: "rustudio" } },
+      "tools/list": { tools: [{ name: "get_tree" }] },
+    };
+    for (const [method, params] of [["initialize", init], ["tools/list", {}]]) {
+      const reply = rpc(1, method, params);
+      const m = await app.request();
+      app.answer(m.id, { jsonrpc: "2.0", id: 1, result: results[method] }, method === "initialize" ? "Phone AI 2" : null);
+      await reply;
+    }
+    await closed(app.ws);
+
+    const hello = await rpc("a", "initialize", init);
+    assert.equal(hello.id, "a");
+    assert.equal(hello.result.serverInfo.name, "rustudio");
+    assert.ok(hello.mcpSession, "a session of its own");
+    const list = await rpc("b", "tools/list", {});
+    assert.equal(list.id, "b");
+    assert.deepEqual(list.result, results["tools/list"]);
+    const call = await rpc("c", "tools/call", { name: "get_tree" });
+    assert.equal(call.result.isError, true);
+    assert.match(call.result.content[0].text, /did not run/);
+    // Another protocol version was never agreed with the app.
+    assert.ok((await rpc("d", "initialize", { ...init, protocolVersion: "2024-11-05" })).error);
+  } finally {
+    await srv.close();
+  }
+});

@@ -79,6 +79,19 @@ const CONFIRM_TIMEOUT: Duration = Duration::from_secs(120);
 #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
 const MAX_AUTH_REQUESTS: usize = 32;
 
+/// Where this runs, as clients and the relay are told.
+pub(crate) fn platform() -> &'static str {
+    if cfg!(target_arch = "wasm32") {
+        "web"
+    } else if cfg!(target_os = "ios") {
+        "ios"
+    } else if cfg!(target_os = "android") {
+        "android"
+    } else {
+        "desktop"
+    }
+}
+
 /// Cuts `s` to at most `max` bytes on a character boundary and marks the cut.
 /// `String::truncate` panics when the index falls inside a multi-byte character
 /// (Thai, emoji), which tool arguments and results are full of.
@@ -607,6 +620,16 @@ impl Mcp {
         }
     }
 
+    /// What the local server tells its clients about this window.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn share_info(&self, info: &J) {
+        if let Ok(mut s) = self.shared.lock() {
+            if s.info != *info {
+                s.info = info.clone();
+            }
+        }
+    }
+
     fn deliver_reply(&self, reply: ReplySink, r: ToolResult) {
         match reply {
             #[cfg(not(target_arch = "wasm32"))]
@@ -800,6 +823,15 @@ impl crate::app::Editor {
         {
             let info = self.mcp_session_json(0);
             self.mcp.sync_server_web(ctx, &info);
+            // Clients on the device itself (Termux, `adb forward`) use the
+            // local server, whose address is its own.
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(port) = self.mcp.port() {
+                let mut local = info;
+                local["port"] = json!(port);
+                local["url"] = json!(self.mcp.local_url());
+                self.mcp.share_info(&local);
+            }
         }
         self.mcp.output.sync(&self.game.log, self.game.log_drained);
         let rev = (self.game.doc.id, self.game.doc.revision);
@@ -974,9 +1006,7 @@ impl crate::app::Editor {
         }
         self.mcp.session_t = Some(Instant::now());
         let info = self.mcp_session_json(port);
-        if let Ok(mut s) = self.mcp.shared.lock() {
-            s.info = info.clone();
-        }
+        self.mcp.share_info(&info);
         let text = info.to_string();
         if text == self.mcp.session_json {
             return;
@@ -1015,6 +1045,7 @@ impl crate::app::Editor {
         let pid = 0u32;
         json!({
             "pid": pid,
+            "platform": platform(),
             "port": port,
             "url": url,
             "title": doc.title,
