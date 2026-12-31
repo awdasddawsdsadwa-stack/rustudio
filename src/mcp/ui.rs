@@ -828,6 +828,19 @@ impl Editor {
             }
         }
 
+        #[cfg(target_os = "android")]
+        {
+            ui.add_space(8.0);
+            setting_row(ui, narrow, "Keep Awake", |ui| {
+                changed |= toggle_row(ui, &mut self.mcp.settings.keep_awake, None, touch_sized);
+                ui.label(
+                    RichText::new("Answers MCP with the screen off, while MCP is on. Uses more battery.")
+                        .size(11.5)
+                        .color(theme::text_dim()),
+                );
+            });
+        }
+
         ui.add_space(12.0);
         section_divider(ui);
         ui.add_space(12.0);

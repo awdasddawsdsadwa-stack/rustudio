@@ -1013,6 +1013,11 @@ public class RustudioActivity extends NativeActivity {
         }
     }
 
+    /** Called from native code: the MCP panel's Keep Awake switch. */
+    public void setKeepAwake(boolean on) {
+        KeepAliveService.setKeepAwake(on);
+    }
+
     public boolean isKeepAliveRunning() {
         return KeepAliveService.isRunning();
     }

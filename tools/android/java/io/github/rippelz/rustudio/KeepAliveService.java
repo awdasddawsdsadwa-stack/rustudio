@@ -7,8 +7,10 @@ import android.app.PendingIntent;
 import android.app.Service;
 import android.content.Intent;
 import android.content.pm.ServiceInfo;
+import android.net.wifi.WifiManager;
 import android.os.Build;
 import android.os.IBinder;
+import android.os.PowerManager;
 import android.util.Log;
 
 /**
@@ -16,6 +18,9 @@ import android.util.Log;
  * Cached App Freezer and protects active editor sessions, unsaved place state,
  * and Team Create connections from aggressive background OOM kills when the user
  * switches to another app (Discord, browser, Files, etc.).
+ *
+ * While the person has Keep Awake on in the MCP panel, it also holds a wake
+ * lock, so that MCP calls are answered with the screen off.
  *
  * Automatically stops when the user swipes Rustudio from Recents
  * (`onTaskRemoved` + `android:stopWithTask="true"`), taps the notification's
@@ -29,6 +34,83 @@ public class KeepAliveService extends Service {
 
     private static volatile boolean running = false;
 
+    // Guarded by the class: set from the native thread, held by the service.
+    private static boolean keepAwake = false;
+    private static KeepAliveService instance;
+    private PowerManager.WakeLock wakeLock;
+    private WifiManager.WifiLock wifiLock;
+
+    /** Remembered while the service is stopped, and applied once it runs. */
+    public static void setKeepAwake(boolean on) {
+        synchronized (KeepAliveService.class) {
+            if (keepAwake == on) {
+                return;
+            }
+            keepAwake = on;
+            if (instance != null && running) {
+                instance.syncLocks();
+                instance.refreshNotification();
+            }
+        }
+    }
+
+    /** Holds the locks only while the service runs and the switch is on. */
+    private void syncLocks() {
+        synchronized (KeepAliveService.class) {
+            boolean hold = keepAwake && running;
+            try {
+                if (hold && wakeLock == null) {
+                    PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+                    if (pm != null) {
+                        PowerManager.WakeLock lock =
+                            pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "rustudio:mcp");
+                        lock.setReferenceCounted(false);
+                        lock.acquire();
+                        wakeLock = lock;
+                    }
+                } else if (!hold && wakeLock != null) {
+                    PowerManager.WakeLock lock = wakeLock;
+                    wakeLock = null;
+                    lock.release();
+                }
+            } catch (Throwable t) {
+                Log.w(TAG, "wake lock " + (hold ? "acquire" : "release") + " failed", t);
+            }
+            try {
+                // Android 14 treats this mode as low latency, which does
+                // nothing with the screen off.
+                if (hold && wifiLock == null && Build.VERSION.SDK_INT < 34) {
+                    WifiManager wm = (WifiManager) getApplicationContext().getSystemService(WIFI_SERVICE);
+                    if (wm != null) {
+                        @SuppressWarnings("deprecation")
+                        WifiManager.WifiLock lock =
+                            wm.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "rustudio:mcp");
+                        lock.setReferenceCounted(false);
+                        lock.acquire();
+                        wifiLock = lock;
+                    }
+                } else if (!hold && wifiLock != null) {
+                    WifiManager.WifiLock lock = wifiLock;
+                    wifiLock = null;
+                    lock.release();
+                }
+            } catch (Throwable t) {
+                Log.w(TAG, "Wi-Fi lock " + (hold ? "acquire" : "release") + " failed", t);
+            }
+        }
+    }
+
+    private void refreshNotification() {
+        try {
+            NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+            if (nm != null) {
+                nm.notify(NOTIF_ID, buildNotification());
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "notification update failed", t);
+        }
+    }
+
     public static boolean isRunning() {
         return running;
     }
@@ -36,6 +118,9 @@ public class KeepAliveService extends Service {
     @Override
     public void onCreate() {
         super.onCreate();
+        synchronized (KeepAliveService.class) {
+            instance = this;
+        }
         ensureChannel();
     }
 
@@ -62,6 +147,7 @@ public class KeepAliveService extends Service {
             running = false;
             stopSelf();
         }
+        syncLocks();
         return START_NOT_STICKY;
     }
 
@@ -79,6 +165,12 @@ public class KeepAliveService extends Service {
     @Override
     public void onDestroy() {
         running = false;
+        syncLocks();
+        synchronized (KeepAliveService.class) {
+            if (instance == this) {
+                instance = null;
+            }
+        }
         super.onDestroy();
     }
 
@@ -89,6 +181,7 @@ public class KeepAliveService extends Service {
 
     private void stopAndCleanup() {
         running = false;
+        syncLocks();
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
                 stopForeground(STOP_FOREGROUND_REMOVE);
@@ -149,7 +242,9 @@ public class KeepAliveService extends Service {
             b.setSmallIcon(icon);
         }
         b.setContentTitle("Rustudio session active")
-            .setContentText("Keeping your project alive in the background. Tap to return.")
+            .setContentText(keepAwake
+                ? "Keeping your device awake for MCP. Tap to return."
+                : "Keeping your project alive in the background. Tap to return.")
             .setContentIntent(resumePi)
             .setOngoing(true)
             .setOnlyAlertOnce(true)

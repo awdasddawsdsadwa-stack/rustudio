@@ -359,6 +359,9 @@ pub struct Mcp {
     pub(crate) web: Option<web_transport::WebTransport>,
     #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
     pub(crate) auth_requests: VecDeque<web_transport::PendingAuth>,
+    /// What the system was last told ([`Mcp::wants_awake`]).
+    #[cfg(target_os = "android")]
+    awake: bool,
     /// Why the server isn't listening (port taken, …).
     pub error: Option<String>,
     pub activity: VecDeque<Activity>,
@@ -401,6 +404,8 @@ impl Default for Mcp {
             web: None,
             #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
             auth_requests: VecDeque::new(),
+            #[cfg(target_os = "android")]
+            awake: false,
             error: None,
             activity: VecDeque::new(),
             pending: Vec::new(),
@@ -520,6 +525,12 @@ impl Mcp {
 
     pub fn wanted(&self) -> bool {
         self.settings.enabled || self.env_port.is_some()
+    }
+
+    /// Whether the device should stay awake for MCP: only while it is on.
+    #[cfg(any(target_os = "android", test))]
+    fn wants_awake(&self) -> bool {
+        self.settings.keep_awake && self.wanted()
     }
 
     /// True when MCP has an active transport or pending work that should keep
@@ -833,6 +844,14 @@ impl crate::app::Editor {
                 self.mcp.share_info(&local);
             }
         }
+        #[cfg(target_os = "android")]
+        {
+            let awake = self.mcp.wants_awake();
+            if self.mcp.awake != awake {
+                self.mcp.awake = awake;
+                rustudio_core::android_ffi::set_keep_awake(awake);
+            }
+        }
         self.mcp.output.sync(&self.game.log, self.game.log_drained);
         let rev = (self.game.doc.id, self.game.doc.revision);
         if (self.mcp.doc_rev.0, self.mcp.doc_rev.1) != rev {
@@ -1064,6 +1083,17 @@ mod tests {
 
     fn line(at: &str, text: &str) -> LogLine {
         LogLine { at: at.into(), level: Level::Info, text: text.into() }
+    }
+
+    #[test]
+    fn the_device_stays_awake_only_for_mcp() {
+        let mut mcp = Mcp::default();
+        mcp.settings.enabled = true;
+        assert!(!mcp.wants_awake(), "off until asked for");
+        mcp.settings.keep_awake = true;
+        assert!(mcp.wants_awake());
+        mcp.settings.enabled = false;
+        assert!(!mcp.wants_awake());
     }
 
     #[test]

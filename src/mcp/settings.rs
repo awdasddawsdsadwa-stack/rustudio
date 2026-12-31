@@ -140,6 +140,9 @@ pub struct McpSettings {
     pub token: String,
     pub groups: Groups,
     pub confirm: Confirm,
+    /// Android: keep the device awake while MCP is on, so that calls are
+    /// answered with the screen off. Uses more battery.
+    pub keep_awake: bool,
 }
 
 impl Default for McpSettings {
@@ -152,6 +155,7 @@ impl Default for McpSettings {
             token: String::new(),
             groups: Groups::default(),
             confirm: Confirm::Live,
+            keep_awake: false,
         }
     }
 }
@@ -338,7 +342,7 @@ mod tests {
     #[test]
     fn defaults_keep_live_writes_off_and_make_a_token() {
         let s = McpSettings::load(None);
-        assert!(!s.enabled);
+        assert!(!s.enabled && !s.keep_awake);
         assert!(s.groups.read && s.groups.edit && !s.groups.live);
         assert_eq!(s.confirm, Confirm::Live);
         assert_eq!(s.token.len(), 32);
@@ -352,6 +356,7 @@ mod tests {
         let mut s = McpSettings::load(None);
         s.enabled = true;
         s.port = 45000;
+        s.keep_awake = true;
         s.groups.live = true;
         s.confirm = Confirm::Writes;
         s.save(&file).unwrap();

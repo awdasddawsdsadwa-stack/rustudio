@@ -592,6 +592,11 @@ pub fn haptic(kind: u8) {
     call_void_int("performHaptic", kind as i32);
 }
 
+/// Holds a wake lock while the keep-alive service runs (MCP > Keep Awake).
+pub fn set_keep_awake(on: bool) {
+    call_void_bool("setKeepAwake", on);
+}
+
 /// RECORD_AUDIO: 0 while the system asks (this starts it), 1 granted, 2 refused.
 pub fn microphone_permission() -> i32 {
     call_int("microphonePermission")
