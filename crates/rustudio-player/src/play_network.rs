@@ -11060,4 +11060,98 @@ mod parallel_solo_parity_tests {
         }
         assert!(joined, "remote guest never received initial scripted Player.Character");
     }
+
+    /// Team Test's base: two people on their own QUIC links share one server,
+    /// see each other, and a remote from one reaches the other through it.
+    #[test]
+    fn two_remote_guests_share_one_server() {
+        let dt = 1.0 / 60.0;
+        let new_game = || {
+            let mut game = Game::new(None);
+            game.fixed_dt = Some(dt);
+            game.keep_game_settings = false;
+            game
+        };
+        let mut host = new_game();
+        let root = host.doc.dom.root_ref();
+        let storage = host.doc.find_child(root, "ReplicatedStorage").unwrap();
+        host.doc.dom.insert(storage, InstanceBuilder::new("RemoteEvent").with_name("Ping"));
+        let scripts = host.doc.find_child(root, "ServerScriptService").unwrap();
+        host.doc.dom.insert(
+            scripts,
+            InstanceBuilder::new("Script").with_name("Relay").with_property(
+                "Source",
+                r#"
+                local ping = game.ReplicatedStorage.Ping
+                ping.OnServerEvent:Connect(function(player, text)
+                    ping:FireAllClients(player.Name .. ":" .. text)
+                end)
+                "#,
+            ),
+        );
+
+        let listener = Listener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let (addr, invite) = (listener.addr(), listener.invite());
+        let mut server = Network::Host(listener, Vec::new());
+        let mut guests: Vec<(Guest, Game)> = (0..2)
+            .map(|_| {
+                let Network::Guest(guest) = Network::connect(addr, &invite).unwrap() else { unreachable!() };
+                (guest, new_game())
+            })
+            .collect();
+        let ctx = egui::Context::default();
+        let kb = PlayKeyboard::unfocused();
+        let mut run_until = |guests: &mut Vec<(Guest, Game)>, what: &str, expr: &str| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            loop {
+                server.tick(&mut host, &mut (), &ctx, dt, false).unwrap();
+                for (guest, game) in guests.iter_mut() {
+                    guest.tick_with_keyboard(game, &mut (), &kb, dt, true).expect("a guest was disconnected");
+                }
+                let seen: Vec<String> = guests
+                    .iter_mut()
+                    .map(|(_, game)| match game.play {
+                        Some(_) => LocalSoloPair::eval(game, Side::Client, expr),
+                        None => "not joined".into(),
+                    })
+                    .collect();
+                if seen.iter().all(|s| s == "true") {
+                    return;
+                }
+                assert!(std::time::Instant::now() < deadline, "{what}: {seen:?}");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+
+        run_until(
+            &mut guests,
+            "both guests see two players with characters",
+            "tostring(#game.Players:GetPlayers() == 2 and game.Players:GetPlayers()[1].Character ~= nil \
+             and game.Players:GetPlayers()[2].Character ~= nil)",
+        );
+        let names: Vec<String> = guests
+            .iter_mut()
+            .map(|(_, game)| LocalSoloPair::eval(game, Side::Client, "game.Players.LocalPlayer.Name"))
+            .collect();
+        assert_ne!(names[0], names[1], "each guest is its own player");
+
+        for (_, game) in &mut guests {
+            LocalSoloPair::eval(
+                game,
+                Side::Client,
+                "(function() game.ReplicatedStorage.Ping.OnClientEvent:Connect(function(t) \
+                 workspace:SetAttribute('Got', t) end) return 'ok' end)()",
+            );
+        }
+        LocalSoloPair::eval(
+            &mut guests[0].1,
+            Side::Client,
+            "(function() game.ReplicatedStorage.Ping:FireServer('hi') return 'ok' end)()",
+        );
+        run_until(
+            &mut guests,
+            "both guests hear the first one",
+            &format!("tostring(workspace:GetAttribute('Got') == '{}:hi')", names[0]),
+        );
+    }
 }
