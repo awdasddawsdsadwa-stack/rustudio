@@ -7,11 +7,22 @@ import android.app.PendingIntent;
 import android.app.Service;
 import android.content.Intent;
 import android.content.pm.ServiceInfo;
+import android.graphics.PixelFormat;
+import android.graphics.drawable.GradientDrawable;
 import android.net.wifi.WifiManager;
 import android.os.Build;
+import android.os.Handler;
 import android.os.IBinder;
+import android.os.Looper;
 import android.os.PowerManager;
+import android.provider.Settings;
 import android.util.Log;
+import android.view.Gravity;
+import android.view.MotionEvent;
+import android.view.View;
+import android.view.ViewConfiguration;
+import android.view.WindowManager;
+import android.widget.ImageView;
 
 /**
  * Low-priority Foreground Service that keeps Rustudio's process out of Android's
@@ -20,7 +31,12 @@ import android.util.Log;
  * switches to another app (Discord, browser, Files, etc.).
  *
  * While the person has Keep Awake on in the MCP panel, it also holds a wake
- * lock, so that MCP calls are answered with the screen off.
+ * lock, so that MCP calls are answered with the screen off, and shows a small
+ * floating bubble while another app is in front. Some phones have their own
+ * freezer that ignores foreground services and wake locks: Hiber on an
+ * Infinix X6525 (Android 13) froze Rustudio 5 s after leaving it and closed
+ * its sockets 3 s later. Its log shows that it spares apps with a visible
+ * overlay window ("importantcase is : float_window").
  *
  * Automatically stops when the user swipes Rustudio from Recents
  * (`onTaskRemoved` + `android:stopWithTask="true"`), taps the notification's
@@ -40,6 +56,11 @@ public class KeepAliveService extends Service {
     private PowerManager.WakeLock wakeLock;
     private WifiManager.WifiLock wifiLock;
 
+    private static final Handler MAIN = new Handler(Looper.getMainLooper());
+    // Main thread only.
+    private static boolean activityVisible = false;
+    private View bubble;
+
     /** Remembered while the service is stopped, and applied once it runs. */
     public static void setKeepAwake(boolean on) {
         synchronized (KeepAliveService.class) {
@@ -50,6 +71,139 @@ public class KeepAliveService extends Service {
             if (instance != null && running) {
                 instance.syncLocks();
                 instance.refreshNotification();
+            }
+        }
+        MAIN.post(KeepAliveService::syncBubble);
+    }
+
+    /** Main thread: whether Rustudio itself is on screen. */
+    public static void setActivityVisible(boolean visible) {
+        activityVisible = visible;
+        syncBubble();
+    }
+
+    /** Main thread: shows the bubble only for Keep Awake, behind another app. */
+    private static void syncBubble() {
+        KeepAliveService service;
+        boolean show;
+        synchronized (KeepAliveService.class) {
+            service = instance;
+            show = keepAwake && running && !activityVisible;
+        }
+        if (service == null) {
+            return;
+        }
+        if (show && Settings.canDrawOverlays(service)) {
+            service.showBubble();
+        } else {
+            service.hideBubble();
+        }
+    }
+
+    private void showBubble() {
+        if (bubble != null) {
+            return;
+        }
+        try {
+            WindowManager wm = (WindowManager) getSystemService(WINDOW_SERVICE);
+            float density = getResources().getDisplayMetrics().density;
+            int size = Math.round(40 * density);
+            int pad = Math.round(6 * density);
+            GradientDrawable circle = new GradientDrawable();
+            circle.setShape(GradientDrawable.OVAL);
+            circle.setColor(0xCC202124);
+            ImageView view = new ImageView(this);
+            view.setBackground(circle);
+            view.setPadding(pad, pad, pad, pad);
+            view.setImageDrawable(getApplicationInfo().loadIcon(getPackageManager()));
+            view.setContentDescription("Return to Rustudio");
+            WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
+                size,
+                size,
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+                PixelFormat.TRANSLUCENT
+            );
+            lp.gravity = Gravity.TOP | Gravity.LEFT;
+            lp.y = getResources().getDisplayMetrics().heightPixels / 3;
+            lp.setTitle("Rustudio MCP");
+            view.setOnClickListener(v -> openRustudio());
+            view.setOnTouchListener(new BubbleDrag(wm, lp));
+            wm.addView(view, lp);
+            bubble = view;
+        } catch (Throwable t) {
+            Log.w(TAG, "bubble failed", t);
+        }
+    }
+
+    private void hideBubble() {
+        View view = bubble;
+        bubble = null;
+        if (view == null) {
+            return;
+        }
+        try {
+            ((WindowManager) getSystemService(WINDOW_SERVICE)).removeViewImmediate(view);
+        } catch (Throwable t) {
+            Log.w(TAG, "bubble removal failed", t);
+        }
+    }
+
+    private void openRustudio() {
+        try {
+            Intent intent = new Intent(this, RustudioActivity.class);
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT);
+            startActivity(intent);
+        } catch (Throwable t) {
+            Log.w(TAG, "return from bubble failed", t);
+        }
+    }
+
+    /** Moves the bubble with the finger; a touch that stays put is a click. */
+    private static final class BubbleDrag implements View.OnTouchListener {
+        private final WindowManager wm;
+        private final WindowManager.LayoutParams lp;
+        private float downX;
+        private float downY;
+        private int startX;
+        private int startY;
+        private boolean moved;
+
+        BubbleDrag(WindowManager wm, WindowManager.LayoutParams lp) {
+            this.wm = wm;
+            this.lp = lp;
+        }
+
+        @Override
+        public boolean onTouch(View view, MotionEvent event) {
+            switch (event.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    downX = event.getRawX();
+                    downY = event.getRawY();
+                    startX = lp.x;
+                    startY = lp.y;
+                    moved = false;
+                    return true;
+                case MotionEvent.ACTION_MOVE:
+                    float dx = event.getRawX() - downX;
+                    float dy = event.getRawY() - downY;
+                    int slop = ViewConfiguration.get(view.getContext()).getScaledTouchSlop();
+                    if (moved || Math.hypot(dx, dy) > slop) {
+                        moved = true;
+                        // Kept on screen: a bubble nobody can see may not count.
+                        android.util.DisplayMetrics dm = view.getResources().getDisplayMetrics();
+                        lp.x = Math.max(0, Math.min(dm.widthPixels - lp.width, startX + Math.round(dx)));
+                        lp.y = Math.max(0, Math.min(dm.heightPixels - lp.height, startY + Math.round(dy)));
+                        wm.updateViewLayout(view, lp);
+                    }
+                    return true;
+                case MotionEvent.ACTION_UP:
+                    if (!moved) {
+                        view.performClick();
+                    }
+                    return true;
+                default:
+                    return false;
             }
         }
     }
@@ -148,6 +302,7 @@ public class KeepAliveService extends Service {
             stopSelf();
         }
         syncLocks();
+        syncBubble();
         return START_NOT_STICKY;
     }
 
@@ -166,6 +321,7 @@ public class KeepAliveService extends Service {
     public void onDestroy() {
         running = false;
         syncLocks();
+        hideBubble();
         synchronized (KeepAliveService.class) {
             if (instance == this) {
                 instance = null;
@@ -182,6 +338,7 @@ public class KeepAliveService extends Service {
     private void stopAndCleanup() {
         running = false;
         syncLocks();
+        hideBubble();
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
                 stopForeground(STOP_FOREGROUND_REMOVE);

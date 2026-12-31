@@ -834,7 +834,7 @@ impl Editor {
             setting_row(ui, narrow, "Keep Awake", |ui| {
                 changed |= toggle_row(ui, &mut self.mcp.settings.keep_awake, None, touch_sized);
                 ui.label(
-                    RichText::new("Answers MCP with the screen off, while MCP is on. Uses more battery.")
+                    RichText::new("Answers MCP from other apps and with the screen off, while MCP is on. Uses more battery.")
                         .size(11.5)
                         .color(theme::text_dim()),
                 );

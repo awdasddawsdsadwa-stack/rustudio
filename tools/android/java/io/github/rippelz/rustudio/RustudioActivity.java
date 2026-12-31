@@ -965,9 +965,16 @@ public class RustudioActivity extends NativeActivity {
     @Override
     protected void onStart() {
         super.onStart();
+        KeepAliveService.setActivityVisible(true);
         if (!isTestLoopLaunch) {
             startKeepAliveService();
         }
+    }
+
+    @Override
+    protected void onStop() {
+        KeepAliveService.setActivityVisible(false);
+        super.onStop();
     }
 
     @Override
@@ -1016,6 +1023,46 @@ public class RustudioActivity extends NativeActivity {
     /** Called from native code: the MCP panel's Keep Awake switch. */
     public void setKeepAwake(boolean on) {
         KeepAliveService.setKeepAwake(on);
+        runOnUiThread(() -> askForBubble(on));
+    }
+
+    /**
+     * Keep Awake's bubble needs "Display over other apps". Asked once; turning
+     * the switch off and on asks again.
+     */
+    private void askForBubble(boolean on) {
+        android.content.SharedPreferences prefs = getSharedPreferences("keep_alive", MODE_PRIVATE);
+        if (!on) {
+            prefs.edit().remove("bubble_asked").apply();
+            return;
+        }
+        if (isTestLoopLaunch || isFinishing() || Settings.canDrawOverlays(this)
+                || prefs.getBoolean("bubble_asked", false)) {
+            return;
+        }
+        try {
+            new AlertDialog.Builder(this)
+                .setTitle("Keep MCP working in other apps?")
+                .setMessage("Some phones freeze Rustudio a few seconds after you leave it. "
+                    + "A small floating bubble can prevent that. "
+                    + "Allow Rustudio to display over other apps on the next screen.")
+                .setPositiveButton("Open settings", (d, w) -> {
+                    prefs.edit().putBoolean("bubble_asked", true).apply();
+                    try {
+                        startActivity(new Intent(
+                            Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                            Uri.parse("package:" + getPackageName())
+                        ));
+                    } catch (Throwable t) {
+                        Log.w(TAG, "overlay settings unavailable", t);
+                    }
+                })
+                .setNegativeButton("Not now", (d, w) ->
+                    prefs.edit().putBoolean("bubble_asked", true).apply())
+                .show();
+        } catch (Throwable t) {
+            Log.w(TAG, "bubble question failed", t);
+        }
     }
 
     public boolean isKeepAliveRunning() {
